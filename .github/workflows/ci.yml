@@ -10,7 +10,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-24.04]
+        # windows-latest now ships VS2026/MSVC 14.5x where plugins using
+        # <experimental/coroutine> fail with STL1011; stay on the VS2022 image.
+        os: [windows-2022, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -50,7 +52,11 @@ jobs:
           channel: stable
           cache: true
       - run: flutter pub get --enforce-lockfile
+      # No release keystore in this fork: sign with the debug key so the APK
+      # is installable for personal testing (repo-supported internal mode).
       - run: flutter build apk --release --split-per-abi
+        env:
+          SYLPHY_INTERNAL_DEBUG_SIGNING: '1'
       - name: Android artifacts
         uses: actions/upload-artifact@v4
         with:
