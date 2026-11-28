@@ -12,6 +12,7 @@ import 'package:xml/xml.dart';
 import '../core/models.dart';
 import 'local_library.dart' show audioExtensions;
 import 'lyrics.dart';
+import 'text_encoding.dart';
 
 part 'webdav.dart';
 part 'fn_music.dart';

@@ -10,12 +10,16 @@ class FnMusicAdapter extends MusicAdapter {
 
   final AuthVault vault;
   final StrictTransport transport = StrictTransport();
+  // One secure-storage read per adapter instead of one per request: a full
+  // 130k-track scan issues hundreds of calls and each platform-channel read
+  // adds latency to every page.
+  String? _token;
 
   Uri _url(String path, [Map<String, String>? query]) =>
       appendPath(profile, 'api/v1/$path', query);
 
   Future<Map<String, String>> _headers() async {
-    final token = await vault.read(profile.id, 'token');
+    final token = _token ??= await vault.read(profile.id, 'token');
     return {
       'Accept': 'application/json',
       if (token != null && token.isNotEmpty) 'Cookie': 'music-token=$token',
@@ -36,7 +40,12 @@ class FnMusicAdapter extends MusicAdapter {
       body: body,
       retrySafe: method == 'GET',
     );
-    final envelope = jsonDecode(response.body) as Map<String, dynamic>;
+    // package:http falls back to latin1 when the server omits charset on a
+    // non-JSON content type, which turns every Chinese title into mojibake.
+    // The API always speaks UTF-8 JSON; decode the bytes explicitly.
+    final envelope =
+        jsonDecode(utf8.decode(response.bodyBytes, allowMalformed: true))
+            as Map<String, dynamic>;
     final code = (envelope['code'] as num?)?.toInt() ?? -1;
     if (code != 0) {
       if (code == 99999 || code == 120001) {
@@ -74,6 +83,7 @@ class FnMusicAdapter extends MusicAdapter {
     );
     final token = data['userToken']?.toString() ?? '';
     if (token.isEmpty) throw StateError('飞牛音乐未返回登录令牌');
+    _token = token;
     await vault.write(profile.id, 'token', token);
     final serverId = config['serverGUID']?.toString() ?? '';
     if (serverId.isNotEmpty) {
@@ -129,8 +139,7 @@ class FnMusicAdapter extends MusicAdapter {
       year: _int(value['year']),
       disc: _int(value['discNo']),
       number: _int(value['trackNo']),
-      missing:
-          value['accessStatus'] == 3 ||
+      missing: value['accessStatus'] == 3 ||
           value['accessStatus'] == '3' ||
           value['isAudioFileDeleted'] == true ||
           value['audioFileDeleted'] == true,
@@ -146,22 +155,41 @@ class FnMusicAdapter extends MusicAdapter {
     );
   }
 
+  Future<Map<String, dynamic>> _trackPage(int page, int size) async => _map(
+        await _api('GET', 'track/list',
+            query: {'page': '$page', 'size': '$size'}),
+      );
+
+  List<Map<String, dynamic>> _entries(Map<String, dynamic> data) =>
+      (data['list'] as List? ?? []).whereType<Map<String, dynamic>>().toList();
+
   @override
   Stream<List<Track>> libraryPages() async* {
-    const size = 200;
+    // Large libraries (100k+ tracks) were fetched 200 rows per request, fully
+    // serialized: hundreds of round trips plus one staging pause each. Ask for
+    // bigger pages, adapt to whatever cap the server actually applies, and
+    // prefetch the next page while the consumer stages the current one.
+    const requestedSize = 1000;
+    const fallbackSize = 200;
+    var size = requestedSize;
     var received = 0;
+    var page = 1;
     String? firstPreviousPage;
-    for (var page = 1; page <= 100000; page++) {
-      final data = _map(
-        await _api(
-          'GET',
-          'track/list',
-          query: {'page': '$page', 'size': '$size'},
-        ),
-      );
-      final entries = (data['list'] as List? ?? [])
-          .whereType<Map<String, dynamic>>()
-          .toList();
+    var data = await _trackPage(page, size);
+    var entries = _entries(data);
+    // A server that rejects or silently truncates oversized pages falls back
+    // to the historical page size once, then keeps the observed effective size.
+    if (entries.isEmpty && _int(data['total']) > 0) {
+      size = fallbackSize;
+      data = await _trackPage(page, size);
+      entries = _entries(data);
+    }
+    if (entries.isNotEmpty && entries.length < size) {
+      // The server capped the page; keep requesting its effective size so the
+      // "short page means last page" check below stays meaningful.
+      size = entries.length;
+    }
+    while (true) {
       final total = _int(data['total']);
       if (entries.isEmpty) {
         if (page == 1 && total == 0) return;
@@ -176,16 +204,30 @@ class FnMusicAdapter extends MusicAdapter {
         throw StateError('飞牛音乐返回无身份曲目，旧索引已保留');
       }
       received += entries.length;
-      yield entries.map(_track).toList();
-      if (total > 0 && received >= total) return;
-      if (entries.length < size) {
+      final tracks = entries.map(_track).toList();
+      final done = (total > 0 && received >= total) || entries.length < size;
+      if (done) {
         if (total > 0 && received < total) {
           throw StateError('飞牛音乐索引不完整，旧索引已保留');
         }
+        yield tracks;
         return;
       }
+      if (page >= 100000) {
+        throw StateError('飞牛音乐索引页数超出安全上限');
+      }
+      // Start the next request before yielding: network transfer overlaps the
+      // consumer's SQLite staging transaction instead of waiting for it.
+      final next = _trackPage(page + 1, size);
+      // If the consumer cancels while suspended at yield, the generator is
+      // closed and nobody awaits `next`; ignore() keeps its late failure from
+      // becoming an unhandled async error. A resumed await still sees errors.
+      next.ignore();
+      yield tracks;
+      data = await next;
+      entries = _entries(data);
+      page++;
     }
-    throw StateError('飞牛音乐索引页数超出安全上限');
   }
 
   @override
@@ -295,7 +337,8 @@ class FnMusicAdapter extends MusicAdapter {
   Future<void> mutatePlaylist(
     RemotePlaylist before,
     List<String> desired,
-  ) async => throw UnsupportedError('暂未开放飞牛音乐云歌单写入');
+  ) async =>
+      throw UnsupportedError('暂未开放飞牛音乐云歌单写入');
 
   @override
   Future<void> deletePlaylist(String id) async =>
@@ -339,8 +382,10 @@ class FnMusicAdapter extends MusicAdapter {
     final preferred = data['preferred']?.toString();
     final lyric =
         entries.where((e) => e['guid']?.toString() == preferred).firstOrNull ??
-        entries.first;
-    return lyric['content']?.toString();
+            entries.first;
+    final content = lyric['content']?.toString();
+    // fnOS may pass through legacy GBK/UTF-16 LRC files without re-encoding.
+    return content == null ? null : repairLyricText(content);
   }
 
   @override

@@ -25,7 +25,14 @@ jobs:
       - run: flutter pub get --enforce-lockfile
       - name: Windows build
         if: runner.os == 'Windows'
-        run: flutter build windows --debug
+        run: flutter build windows --release
+      - name: Windows artifact
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sylphy-music-windows-x64
+          path: build/windows/x64/runner/Release/
+          if-no-files-found: error
       - name: Linux build
         if: runner.os == 'Linux'
         run: flutter build linux --debug
@@ -43,4 +50,10 @@ jobs:
           channel: stable
           cache: true
       - run: flutter pub get --enforce-lockfile
-      - run: flutter build apk --debug
+      - run: flutter build apk --release --split-per-abi
+      - name: Android artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sylphy-music-android-apks
+          path: build/app/outputs/flutter-apk/app-*-release.apk
+          if-no-files-found: error

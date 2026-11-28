@@ -61,11 +61,18 @@ class LibrarySync extends ChangeNotifier {
         'INSERT OR REPLACE INTO index_runs(source_id,run_id) VALUES (?,?)',
         [source.id, id],
       );
+      // Throttle progress notifications: one notifyListeners per 200-row page
+      // meant hundreds of UI rebuilds per minute on large libraries.
+      var lastPublish = DateTime.now();
       await for (final page in run.adapter.libraryPages()) {
         if (run.cancelled) break;
         await db.stageIndexPage(id, source.id, page);
         count += page.length;
-        _publish(source.id, 'reading', count, '已读取 $count 首，同步不会影响播放');
+        final now = DateTime.now();
+        if (now.difference(lastPublish) >= const Duration(milliseconds: 400)) {
+          lastPublish = now;
+          _publish(source.id, 'reading', count, '已读取 $count 首，同步不会影响播放');
+        }
       }
       if (run.cancelled) {
         _publish(source.id, 'cancelled', count, '已取消，保留原索引');

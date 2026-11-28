@@ -259,6 +259,23 @@ class AppDb {
     await d.execute('CREATE INDEX idx_tracks_visible ON tracks(missing,title)');
   }
 
+  // Expression indexes matching LibraryCatalog's exact grouping/ordering
+  // expressions. Without them every songs/albums/artists page sorts or groups
+  // the whole tracks table, which stutters badly at 100k+ rows.
+  static const _catalogPerfIndexes = <String>[
+    'CREATE INDEX IF NOT EXISTS idx_tracks_title_nocase '
+        'ON tracks(title COLLATE NOCASE,source_id,id)',
+    'CREATE INDEX IF NOT EXISTS idx_tracks_artist_nocase '
+        'ON tracks(artist COLLATE NOCASE,source_id,id)',
+    'CREATE INDEX IF NOT EXISTS idx_tracks_album_nocase '
+        'ON tracks(album COLLATE NOCASE,source_id,id)',
+    'CREATE INDEX IF NOT EXISTS idx_tracks_artist_group '
+        'ON tracks(lower(trim(artist)))',
+    'CREATE INDEX IF NOT EXISTS idx_tracks_album_group '
+        "ON tracks(lower(trim(CASE WHEN album_artist='' THEN artist "
+        "ELSE album_artist END)) || '|' || lower(trim(album)))",
+  ];
+
   static const _trackColumns =
       'source_id,id,title,artist,album,album_artist,duration_ms,cover_id,year,disc,number,remote_json,missing';
   static const _stageTable = '''CREATE TABLE index_tracks AS
@@ -313,7 +330,7 @@ class AppDb {
     await root.create(recursive: true);
     db = await openDatabase(
       p.join(root.path, 'sylphy.sqlite'),
-      version: 24,
+      version: 25,
       onUpgrade: (database, oldVersion, newVersion) async {
         if (oldVersion < 2) {
           await database.execute(
@@ -338,8 +355,8 @@ class AppDb {
               await database.update(
                 'cache',
                 {
-                  'metadata_version': Track.fromRow(tracks.first)
-                      .resourceVersion,
+                  'metadata_version':
+                      Track.fromRow(tracks.first).resourceVersion,
                 },
                 where: 'track_key=?',
                 whereArgs: [ref.key],
@@ -555,6 +572,12 @@ class AppDb {
             await database.execute(sql);
           }
         }
+        if (oldVersion < 25) {
+          // Additive performance indexes only; no data is touched or reset.
+          for (final sql in _catalogPerfIndexes) {
+            await database.execute(sql);
+          }
+        }
       },
       onCreate: (d, v) async {
         for (final sql in <String>[
@@ -614,11 +637,19 @@ class AppDb {
         for (final sql in _rpLayeredV24Schema) {
           await d.execute(sql);
         }
+        for (final sql in _catalogPerfIndexes) {
+          await d.execute(sql);
+        }
       },
     );
     // Additive, empty side tables; no schema-version bump or old-data scan.
     await db.execute(_trackFolderPaths);
     await db.execute(_indexFolderPaths);
+    // Self-heal after an interrupted migration: CREATE INDEX IF NOT EXISTS is
+    // a no-op when the v25 upgrade already committed.
+    for (final sql in _catalogPerfIndexes) {
+      await db.execute(sql);
+    }
     // A killed process never exposes an incomplete remote snapshot. Its staging
     // data is discarded; the next sync starts a fresh server pagination pass.
     await db.delete('index_tracks');
@@ -636,9 +667,11 @@ class AppDb {
 
   Future<void> close() => db.close();
   Future<List<SourceProfile>> sources() async => (await db.query(
-    'sources',
-    orderBy: 'name',
-  )).map(SourceProfile.fromRow).toList();
+        'sources',
+        orderBy: 'name',
+      ))
+          .map(SourceProfile.fromRow)
+          .toList();
   Future<SourceProfile?> source(String id) async {
     final r = await db.query(
       'sources',
@@ -650,16 +683,16 @@ class AppDb {
   }
 
   Future<void> putSource(SourceProfile source) async => db.insert(
-    'sources',
-    source.toRow(),
-    conflictAlgorithm: ConflictAlgorithm.replace,
-  );
+        'sources',
+        source.toRow(),
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
   Future<void> updateSyncTime(String sourceId) async => db.update(
-    'sources',
-    {'last_sync': DateTime.now().millisecondsSinceEpoch},
-    where: 'id=?',
-    whereArgs: [sourceId],
-  );
+        'sources',
+        {'last_sync': DateTime.now().millisecondsSinceEpoch},
+        where: 'id=?',
+        whereArgs: [sourceId],
+      );
   Future<void> replaceSourceTracks(String id, List<Track> tracks) async {
     if (tracks.any((track) => track.ref.sourceId != id)) {
       throw StateError('索引包含其他来源的歌曲');
@@ -694,11 +727,14 @@ class AppDb {
         );
         final path = _catalogPath(track, kind);
         if (path != null) {
-          batch.insert('track_folder_paths', {
-            'source_id': track.ref.sourceId,
-            'id': track.ref.id,
-            'path': path,
-          }, conflictAlgorithm: ConflictAlgorithm.replace);
+          batch.insert(
+              'track_folder_paths',
+              {
+                'source_id': track.ref.sourceId,
+                'id': track.ref.id,
+                'path': path,
+              },
+              conflictAlgorithm: ConflictAlgorithm.replace);
         }
       }
       await batch.commit(noResult: true);
@@ -733,12 +769,15 @@ class AppDb {
         });
         final path = _catalogPath(track, kind);
         if (path != null) {
-          batch.insert('index_folder_paths', {
-            'run_id': runId,
-            'source_id': track.ref.sourceId,
-            'id': track.ref.id,
-            'path': path,
-          }, conflictAlgorithm: ConflictAlgorithm.replace);
+          batch.insert(
+              'index_folder_paths',
+              {
+                'run_id': runId,
+                'source_id': track.ref.sourceId,
+                'id': track.ref.id,
+                'path': path,
+              },
+              conflictAlgorithm: ConflictAlgorithm.replace);
         }
       }
       await batch.commit(noResult: true);
@@ -893,20 +932,23 @@ class AppDb {
         if (tags.trackNumber != null) 'number': tags.trackNumber,
       };
       if (updates.isEmpty) return false;
-      await tx.insert('webdav_track_tags', {
-        'source_id': requested.ref.sourceId,
-        'track_id': requested.ref.id,
-        'resource_version': requested.resourceVersion,
-        'title': clean(tags.title),
-        'artist': clean(tags.artist),
-        'album': clean(tags.album),
-        'album_artist': clean(tags.albumArtist),
-        'year': tags.year,
-        'disc': tags.discNumber,
-        'number': tags.trackNumber,
-        'status': 'done',
-        'updated_at': DateTime.now().millisecondsSinceEpoch,
-      }, conflictAlgorithm: ConflictAlgorithm.replace);
+      await tx.insert(
+          'webdav_track_tags',
+          {
+            'source_id': requested.ref.sourceId,
+            'track_id': requested.ref.id,
+            'resource_version': requested.resourceVersion,
+            'title': clean(tags.title),
+            'artist': clean(tags.artist),
+            'album': clean(tags.album),
+            'album_artist': clean(tags.albumArtist),
+            'year': tags.year,
+            'disc': tags.discNumber,
+            'number': tags.trackNumber,
+            'status': 'done',
+            'updated_at': DateTime.now().millisecondsSinceEpoch,
+          },
+          conflictAlgorithm: ConflictAlgorithm.replace);
       await tx.update(
         'tracks',
         updates,
@@ -933,7 +975,9 @@ class AppDb {
       where: where.isEmpty ? null : where.join(' AND '),
       whereArgs: args,
       orderBy: 'title COLLATE NOCASE',
-    )).map(Track.fromRow).toList();
+    ))
+        .map(Track.fromRow)
+        .toList();
   }
 
   Future<Track?> track(TrackRef ref) async {
@@ -953,8 +997,11 @@ class AppDb {
   ) async {
     final items = (await executor.query(
       'playlists',
-      orderBy: "CASE kind WHEN 'favorites' THEN 0 WHEN 'local' THEN 1 ELSE 2 END,name COLLATE NOCASE",
-    )).map(PlaylistModel.fromRow).toList();
+      orderBy:
+          "CASE kind WHEN 'favorites' THEN 0 WHEN 'local' THEN 1 ELSE 2 END,name COLLATE NOCASE",
+    ))
+        .map(PlaylistModel.fromRow)
+        .toList();
     final settings = await executor.query(
       'settings',
       where: 'key=?',
@@ -988,10 +1035,13 @@ class AppDb {
       final to = items.indexWhere((item) => item.id == targetId);
       if (from < 0 || to < 0) return;
       items.insert(to, items.removeAt(from));
-      await tx.insert('settings', {
-        'key': 'playlist_display_order',
-        'value': jsonEncode(items.map((item) => item.id).toList()),
-      }, conflictAlgorithm: ConflictAlgorithm.replace);
+      await tx.insert(
+          'settings',
+          {
+            'key': 'playlist_display_order',
+            'value': jsonEncode(items.map((item) => item.id).toList()),
+          },
+          conflictAlgorithm: ConflictAlgorithm.replace);
     });
   }
 
@@ -1006,10 +1056,10 @@ class AppDb {
   }
 
   Future<void> putPlaylist(PlaylistModel p) async => db.insert(
-    'playlists',
-    p.toRow(),
-    conflictAlgorithm: ConflictAlgorithm.replace,
-  );
+        'playlists',
+        p.toRow(),
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
   Future<({int count, String? firstKey})> playlistPreview(String id) async {
     final row = (await db.rawQuery(
       'SELECT COUNT(*) AS count, '
@@ -1017,17 +1067,20 @@ class AppDb {
       'ORDER BY position LIMIT 1) AS first_key '
       'FROM playlist_items WHERE playlist_id=?',
       [id, id],
-    )).single;
+    ))
+        .single;
     return (count: row['count'] as int, firstKey: row['first_key'] as String?);
   }
 
   Future<List<String>> playlistKeys(String id) async => (await db.query(
-    'playlist_items',
-    columns: ['track_key'],
-    where: 'playlist_id=?',
-    whereArgs: [id],
-    orderBy: 'position',
-  )).map((r) => r['track_key'] as String).toList();
+        'playlist_items',
+        columns: ['track_key'],
+        where: 'playlist_id=?',
+        whereArgs: [id],
+        orderBy: 'position',
+      ))
+          .map((r) => r['track_key'] as String)
+          .toList();
   Future<void> replacePlaylistKeys(String id, List<String> keys) async {
     await db.transaction((tx) => _replacePlaylistKeys(tx, id, keys));
   }
@@ -1069,9 +1122,8 @@ class AppDb {
       final ids = available[keys[index]];
       batch.insert('playlist_items', {
         'playlist_id': id,
-        'entry_id': ids != null && ids.isNotEmpty
-            ? ids.removeAt(0)
-            : const Uuid().v4(),
+        'entry_id':
+            ids != null && ids.isNotEmpty ? ids.removeAt(0) : const Uuid().v4(),
         'position': index,
         'track_key': keys[index],
       });
@@ -1081,12 +1133,12 @@ class AppDb {
 
   Future<List<({String id, String key})>> playlistEntries(String id) async =>
       (await db.query(
-            'playlist_items',
-            columns: ['entry_id', 'track_key'],
-            where: 'playlist_id=?',
-            whereArgs: [id],
-            orderBy: 'position',
-          ))
+        'playlist_items',
+        columns: ['entry_id', 'track_key'],
+        where: 'playlist_id=?',
+        whereArgs: [id],
+        orderBy: 'position',
+      ))
           .map(
             (row) => (
               id: row['entry_id'] as String,
@@ -1109,11 +1161,10 @@ class AppDb {
         await tx.update(
           'playlists',
           {
-            'status':
-                (playlist.status == SyncStatus.conflict
-                        ? SyncStatus.conflict
-                        : SyncStatus.pending)
-                    .name,
+            'status': (playlist.status == SyncStatus.conflict
+                    ? SyncStatus.conflict
+                    : SyncStatus.pending)
+                .name,
             'message': '',
           },
           where: 'id=?',
@@ -1137,22 +1188,25 @@ class AppDb {
   }
 
   Future<bool> blocked(TrackRef r) async => (await db.query(
-    'blacklist',
-    where: 'track_key=?',
-    whereArgs: [r.key],
-    limit: 1,
-  )).isNotEmpty;
-  Future<Set<String>> blacklist() async =>
-      (await db.query('blacklist'))
-          .map((r) => r['track_key'] as String)
-          .toSet();
+        'blacklist',
+        where: 'track_key=?',
+        whereArgs: [r.key],
+        limit: 1,
+      ))
+          .isNotEmpty;
+  Future<Set<String>> blacklist() async => (await db.query('blacklist'))
+      .map((r) => r['track_key'] as String)
+      .toSet();
   Future<void> setBlocked(TrackRef r, bool blocked) async {
     if (blocked) {
-      await db.insert('blacklist', {
-        'source_id': r.sourceId,
-        'id': r.id,
-        'track_key': r.key,
-      }, conflictAlgorithm: ConflictAlgorithm.ignore);
+      await db.insert(
+          'blacklist',
+          {
+            'source_id': r.sourceId,
+            'id': r.id,
+            'track_key': r.key,
+          },
+          conflictAlgorithm: ConflictAlgorithm.ignore);
     } else {
       await db.delete('blacklist', where: 'track_key=?', whereArgs: [r.key]);
     }
@@ -1169,10 +1223,10 @@ class AppDb {
   }
 
   Future<void> setSetting(String key, String value) async => db.insert(
-    'settings',
-    {'key': key, 'value': value},
-    conflictAlgorithm: ConflictAlgorithm.replace,
-  );
+        'settings',
+        {'key': key, 'value': value},
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
   Future<QueueSnapshot> queue() async {
     try {
       return QueueSnapshot.fromJson(

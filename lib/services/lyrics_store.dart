@@ -12,6 +12,7 @@ import 'lyrics.dart';
 import 'lrc_api.dart';
 import 'media_assets.dart';
 import 'sources.dart';
+import 'text_encoding.dart';
 import 'webdav_tags.dart';
 
 class LyricsStore {
@@ -23,8 +24,8 @@ class LyricsStore {
     this.root, {
     WebDavTags? tags,
     this.lrcApi,
-  }) : tags = tags ?? WebDavTags(factory, cache: cache),
-       _ownsTags = tags == null;
+  })  : tags = tags ?? WebDavTags(factory, cache: cache),
+        _ownsTags = tags == null;
   final WebDavTags tags;
   final LrcApiClient? lrcApi;
   final bool _ownsTags;
@@ -43,13 +44,13 @@ class LyricsStore {
       assets.revision(track.ref.sourceId, key(track)) +
       assets.revision(track.ref.sourceId, manualKey(track));
   File _legacy(Track track, [String suffix = '']) => File(
-    p.join(
-      root.path,
-      'lyrics',
-      sha256.convert(utf8.encode(track.ref.sourceId)).toString(),
-      '${sha256.convert(utf8.encode(track.ref.key))}$suffix.lrc',
-    ),
-  );
+        p.join(
+          root.path,
+          'lyrics',
+          sha256.convert(utf8.encode(track.ref.sourceId)).toString(),
+          '${sha256.convert(utf8.encode(track.ref.key))}$suffix.lrc',
+        ),
+      );
 
   Future<String?> load(Track track, {bool forceRefresh = false}) {
     if (_stopped) return Future.value(null);
@@ -93,8 +94,9 @@ class LyricsStore {
           '.lrc',
         ),
       );
+      // Sidecar .lrc files from NAS libraries are often GBK or UTF-16.
       final localText = await lrc.exists()
-          ? await lrc.readAsString()
+          ? decodeLyricBytes(await lrc.readAsBytes())
           : track.remote['lyrics']?.toString();
       if (localText?.trim().isNotEmpty == true) return localText;
       if (lrcApi == null || !lrcApi.settings.lrcApiEnabled) return localText;
@@ -201,7 +203,7 @@ class LyricsStore {
 
   Future<void> importFile(Track track, File file) async {
     if (await file.length() > 1024 * 1024) throw StateError('歌词文件不能超过 1 MiB');
-    final text = await file.readAsString();
+    final text = decodeLyricBytes(await file.readAsBytes());
     final imported = await assets.put(
       track.ref.sourceId,
       manualKey(track),

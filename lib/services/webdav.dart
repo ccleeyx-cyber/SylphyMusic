@@ -84,10 +84,10 @@ class WebDavAdapter extends MusicAdapter {
   }
 
   String _id(Uri uri) => Uri(
-    pathSegments: uri.pathSegments
-        .skip(_root.pathSegments.where((s) => s.isNotEmpty).length)
-        .where((s) => s.isNotEmpty),
-  ).toString();
+        pathSegments: uri.pathSegments
+            .skip(_root.pathSegments.where((s) => s.isNotEmpty).length)
+            .where((s) => s.isNotEmpty),
+      ).toString();
 
   Uri _uri(String id) {
     final uri = _root.resolve(id);
@@ -97,9 +97,9 @@ class WebDavAdapter extends MusicAdapter {
     return uri;
   }
 
-  Iterable<XmlElement> _children(XmlElement element, String local) => element
-      .childElements
-      .where((e) => e.name.local == local && e.namespaceUri == 'DAV:');
+  Iterable<XmlElement> _children(XmlElement element, String local) =>
+      element.childElements
+          .where((e) => e.name.local == local && e.namespaceUri == 'DAV:');
 
   Future<List<_DavEntry>> _list(Uri directory, {String? password}) async {
     final response = await transport.request(
@@ -201,8 +201,8 @@ class WebDavAdapter extends MusicAdapter {
 
   @override
   Future<List<Track>> fetchLibrary() async => [
-    await for (final page in libraryPages()) ...page,
-  ];
+        await for (final page in libraryPages()) ...page,
+      ];
 
   @override
   Stream<List<Track>> libraryPages() async* {
@@ -250,8 +250,7 @@ class WebDavAdapter extends MusicAdapter {
         final id = _id(entry.uri);
         if (!seenTracks.add(id)) continue;
         final stem = name.substring(0, dot);
-        final lyric =
-            files['${stem.toLowerCase()}.lrc'] ??
+        final lyric = files['${stem.toLowerCase()}.lrc'] ??
             files['${stem.toLowerCase()}.txt'];
         final cover = [
           '${stem.toLowerCase()}.jpg',
@@ -269,12 +268,10 @@ class WebDavAdapter extends MusicAdapter {
           Track(
             ref: TrackRef(profile.id, id),
             title: stem,
-            artist: relative.length >= 3
-                ? relative[relative.length - 3]
-                : '未知艺术家',
-            album: relative.length >= 2
-                ? relative[relative.length - 2]
-                : '未知专辑',
+            artist:
+                relative.length >= 3 ? relative[relative.length - 3] : '未知艺术家',
+            album:
+                relative.length >= 2 ? relative[relative.length - 2] : '未知专辑',
             coverId: cover == null ? '' : _id(cover.uri),
             remote: {
               'size': int.tryParse(entry.properties['getcontentlength'] ?? ''),
@@ -309,8 +306,8 @@ class WebDavAdapter extends MusicAdapter {
     final candidates = known != null
         ? [known]
         : dot < 0
-        ? <String>[]
-        : ['${id.substring(0, dot)}.lrc', '${id.substring(0, dot)}.txt'];
+            ? <String>[]
+            : ['${id.substring(0, dot)}.lrc', '${id.substring(0, dot)}.txt'];
     for (final candidate in candidates) {
       try {
         final response = await transport.request(
@@ -322,10 +319,9 @@ class WebDavAdapter extends MusicAdapter {
         if (response.bodyBytes.length > 1024 * 1024) {
           throw StateError('服务器歌词超过 1 MiB');
         }
-        final text = utf8
-            .decode(response.bodyBytes)
-            .replaceFirst('\uFEFF', '')
-            .trim();
+        // NAS sidecar lyrics are frequently GBK or UTF-16; strict UTF-8
+        // used to throw here and silently drop the whole candidate.
+        final text = decodeLyricBytes(response.bodyBytes).trim();
         if (text.isNotEmpty) return text;
       } on HttpFailure catch (e) {
         if (e.status != 404) rethrow;
@@ -345,7 +341,8 @@ class WebDavAdapter extends MusicAdapter {
   Future<void> mutatePlaylist(
     RemotePlaylist before,
     List<String> desired,
-  ) async => _noPlaylist();
+  ) async =>
+      _noPlaylist();
   @override
   Future<void> deletePlaylist(String id) async => _noPlaylist();
   @override
