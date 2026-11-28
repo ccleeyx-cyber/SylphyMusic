@@ -701,13 +701,16 @@ class SubsonicAdapter extends MusicAdapter {
   SubsonicAdapter(super.profile, this.vault);
   final AuthVault vault;
   final StrictTransport transport = StrictTransport();
+  // One secure-storage read per adapter: a full library scan issues thousands
+  // of requests and each platform-channel read adds latency to every one.
+  String? _password;
   @override
   Future<void> validateConnection() async {
     await _api('ping');
   }
 
   Future<Uri> _url(String method, [Map<String, String>? q]) async {
-    final password = await vault.read(profile.id, 'password');
+    final password = _password ??= await vault.read(profile.id, 'password');
     if (password == null) throw StateError('缺少 OpenSubsonic 密码');
     final salt = const Uuid().v4().replaceAll('-', '').substring(0, 12);
     final token = md5.convert(utf8.encode('$password$salt')).toString();
@@ -742,7 +745,8 @@ class SubsonicAdapter extends MusicAdapter {
       headers: const {'Accept': 'application/json'},
     );
     final data =
-        (jsonDecode(r.body) as Map<String, dynamic>)['subsonic-response']
+        (jsonDecode(utf8.decode(r.bodyBytes, allowMalformed: true))
+                as Map<String, dynamic>)['subsonic-response']
             as Map<String, dynamic>;
     if (data['status'] != 'ok') {
       final code = (data['error'] as Map?)?['code'];
@@ -755,10 +759,12 @@ class SubsonicAdapter extends MusicAdapter {
 
   @override
   Future<void> login(String password) async {
+    _password = password;
     await vault.write(profile.id, 'password', password);
     try {
       await _api('ping');
     } catch (_) {
+      _password = '';
       await vault.write(profile.id, 'password', '');
       rethrow;
     }
@@ -795,33 +801,50 @@ class SubsonicAdapter extends MusicAdapter {
 
   @override
   Stream<List<Track>> libraryPages() async* {
+    // The old path fetched every album's songs one request at a time: a
+    // 130k-track library (~13k albums) meant 13k serial round trips. Album
+    // details are independent, so fetch them in bounded-parallel batches and
+    // keep the original ordering, duplicate detection and 250-row pages.
+    const albumPageSize = 500; // Subsonic getAlbumList2 maximum.
+    const concurrency = 8;
     final seenAlbums = <String>{};
-    for (var offset = 0; offset < 1000000; offset += 300) {
+    for (var offset = 0; offset < 1000000; offset += albumPageSize) {
       final res = await _api('getAlbumList2', {
         'type': 'alphabeticalByName',
-        'size': '300',
+        'size': '$albumPageSize',
         'offset': '$offset',
       });
-      final albums = ((res['albumList2'] as Map?)?['album'] as List? ?? []);
-      for (final a in albums.whereType<Map<String, dynamic>>()) {
+      final albums = ((res['albumList2'] as Map?)?['album'] as List? ?? [])
+          .whereType<Map<String, dynamic>>()
+          .toList();
+      for (final a in albums) {
         if (!seenAlbums.add(a['id'].toString())) {
           throw StateError('服务器专辑分页没有前进，已保留旧索引');
         }
-        final data = await _api('getAlbum', {'id': a['id'].toString()});
-        final album = data['album'] as Map?;
+      }
+      for (var i = 0; i < albums.length; i += concurrency) {
+        final batch = albums.skip(i).take(concurrency);
+        // Future.wait keeps listening to every future, so a failed batch
+        // never leaves unhandled async errors behind on cancellation.
+        final results = await Future.wait([
+          for (final a in batch) _api('getAlbum', {'id': a['id'].toString()}),
+        ]);
         final page = <Track>[];
-        for (final song
-            in (album?['song'] as List? ?? [])
-                .whereType<Map<String, dynamic>>()) {
-          page.add(_track(song));
-          if (page.length == 250) {
-            yield List.of(page);
-            page.clear();
+        for (final data in results) {
+          final album = data['album'] as Map?;
+          for (final song
+              in (album?['song'] as List? ?? [])
+                  .whereType<Map<String, dynamic>>()) {
+            page.add(_track(song));
+            if (page.length == 250) {
+              yield List.of(page);
+              page.clear();
+            }
           }
         }
         if (page.isNotEmpty) yield page;
       }
-      if (albums.length < 300) break;
+      if (albums.length < albumPageSize) break;
     }
   }
 
