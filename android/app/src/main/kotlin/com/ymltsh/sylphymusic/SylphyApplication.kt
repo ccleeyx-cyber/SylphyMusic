@@ -90,6 +90,32 @@ class SylphyApplication : Application() {
         }) }
         if (sourceReady) invoke.run() else waitingResolvers.add(invoke)
     }
+    /** Head-unit library browsing: metadata only, answered by the Dart catalog. */
+    fun browseLibrary(parent: String, offset: Int, limit: Int, completed: (JSONObject?) -> Unit) =
+        callResolver("browse", mapOf("parent" to parent, "offset" to offset, "limit" to limit), completed)
+    /** Track metadata for a browsed identity; playback still resolves through Dart. */
+    fun trackInfo(key: String, completed: (JSONObject?) -> Unit) =
+        callResolver("track", key, completed)
+    private fun callResolver(method: String, args: Any?, completed: (JSONObject?) -> Unit) {
+        engine()
+        val handler = android.os.Handler(mainLooper)
+        var finished = false
+        var invoke: Runnable? = null
+        val timeout = Runnable {
+            if (!finished) { finished = true; waitingResolvers.remove(invoke); completed(null) }
+        }
+        handler.postDelayed(timeout, 15000)
+        invoke = Runnable { if (!finished) playbackResolver!!.invokeMethod(method, args, object : MethodChannel.Result {
+            override fun success(result: Any?) {
+                if (finished) return
+                finished = true; handler.removeCallbacks(timeout)
+                completed((result as? Map<*, *>)?.let(::JSONObject))
+            }
+            override fun error(code: String, message: String?, details: Any?) { success(null) }
+            override fun notImplemented() { success(null) }
+        }) }
+        if (sourceReady) invoke.run() else waitingResolvers.add(invoke)
+    }
     override fun onCreate() {
         super.onCreate()
         Log.i("SylphyLifecycle", "application_created pid=${android.os.Process.myPid()}")

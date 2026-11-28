@@ -12,6 +12,7 @@ import 'package:synchronized/synchronized.dart';
 import 'package:uuid/uuid.dart';
 
 import '../core/models.dart';
+import '../data/library_catalog.dart';
 import 'artwork.dart';
 import 'listening_events.dart';
 import 'playback.dart';
@@ -83,6 +84,21 @@ class AndroidMedia3Playback extends PlaybackCoordinator {
         if (!_closing) cache.release(TrackRef.parse(call.arguments as String));
         return null;
       }
+      if (call.method == 'browse' && !_closing) {
+        try {
+          return await _browse(
+              Map<String, dynamic>.from(call.arguments as Map));
+        } catch (_) {
+          return null;
+        }
+      }
+      if (call.method == 'track' && !_closing) {
+        try {
+          return await _trackInfo(call.arguments as String);
+        } catch (_) {
+          return null;
+        }
+      }
       if (call.method != 'resolve' || _closing) return null;
       final future = _resolve(TrackRef.parse(call.arguments as String));
       _resolving.add(future);
@@ -139,92 +155,202 @@ class AndroidMedia3Playback extends PlaybackCoordinator {
   }
 
   Future<void> _accept(String? json) => _updates.synchronized(() async {
-    if (json == null || _closing) return;
-    final data = jsonDecode(json) as Map<String, dynamic>;
-    if (_sessionId != data['sessionId']) {
-      _sessionId = data['sessionId'] as String?;
-      _lastSequence = -1;
-      _acceptedRevision = -1;
-    }
-    final sequence = (data['sequence'] as num?)?.toInt() ?? 0;
-    if (sequence <= _lastSequence) return;
-    _lastSequence = sequence;
-    final old = current;
-    final oldRef = currentRef;
-    if (data['items'] is List) {
-      _entries = (data['items'] as List)
-          .map((e) => Map<String, dynamic>.from(e as Map))
-          .toList();
-      _acceptedRevision = (data['revision'] as num).toInt();
-    }
-    final nextTransition = (data['transition'] as num?)?.toInt() ?? 0;
-    final index = _entries.isEmpty
-        ? 0
-        : (data['index'] as int).clamp(0, _entries.length - 1);
-    position = Duration(milliseconds: (data['position'] as num).toInt());
-    snapshot = QueueSnapshot(
-      tracks: _entries.map((e) => e['key'] as String).toList(),
-      index: index,
-      positionMs: position.inMilliseconds,
-      repeat: data['repeat'] == 1 ? RepeatKind.one : RepeatKind.all,
-      shuffle: data['shuffle'] == true,
-      order: List<int>.from(data['order'] as List? ?? snapshot.order),
-      history: List<int>.from(data['history'] as List? ?? snapshot.history),
-    );
-    _intent = data['playWhenReady'] == true;
-    playing = data['playing'] == true;
-    buffering = data['buffering'] == true;
-    error = switch (data['error']) {
-      null => null,
-      'focus_denied' => '系统暂时未授予音频焦点，请稍后重试',
-      _ => '音频播放失败，请重试或检查来源',
-    };
-    speed = (data['rate'] as num).toDouble();
-    volume = (data['volume'] as num).toDouble();
-    replayGain = data['gain'] as String? ?? 'no';
-    deClickEnabled = data['declick'] == true;
-    _loadedOutput = data['loaded'] == true;
-    final changed =
-        oldRef != currentRef ||
-        (_transition >= 0 && _transition != nextTransition);
-    _transition = nextTransition;
-    if (changed && oldRef != null) {
-      emitListeningBoundary(oldRef, switch (data['boundary']) {
-        'completed' => ListeningBoundaryKind.completed,
-        'repeatOne' => ListeningBoundaryKind.repeatOne,
-        'stopped' => ListeningBoundaryKind.stopped,
-        _ => ListeningBoundaryKind.manualSkip,
+        if (json == null || _closing) return;
+        final data = jsonDecode(json) as Map<String, dynamic>;
+        if (_sessionId != data['sessionId']) {
+          _sessionId = data['sessionId'] as String?;
+          _lastSequence = -1;
+          _acceptedRevision = -1;
+        }
+        final sequence = (data['sequence'] as num?)?.toInt() ?? 0;
+        if (sequence <= _lastSequence) return;
+        _lastSequence = sequence;
+        final old = current;
+        final oldRef = currentRef;
+        if (data['items'] is List) {
+          _entries = (data['items'] as List)
+              .map((e) => Map<String, dynamic>.from(e as Map))
+              .toList();
+          _acceptedRevision = (data['revision'] as num).toInt();
+        }
+        final nextTransition = (data['transition'] as num?)?.toInt() ?? 0;
+        final index = _entries.isEmpty
+            ? 0
+            : (data['index'] as int).clamp(0, _entries.length - 1);
+        position = Duration(milliseconds: (data['position'] as num).toInt());
+        snapshot = QueueSnapshot(
+          tracks: _entries.map((e) => e['key'] as String).toList(),
+          index: index,
+          positionMs: position.inMilliseconds,
+          repeat: data['repeat'] == 1 ? RepeatKind.one : RepeatKind.all,
+          shuffle: data['shuffle'] == true,
+          order: List<int>.from(data['order'] as List? ?? snapshot.order),
+          history: List<int>.from(data['history'] as List? ?? snapshot.history),
+        );
+        _intent = data['playWhenReady'] == true;
+        playing = data['playing'] == true;
+        buffering = data['buffering'] == true;
+        error = switch (data['error']) {
+          null => null,
+          'focus_denied' => '系统暂时未授予音频焦点，请稍后重试',
+          _ => '音频播放失败，请重试或检查来源',
+        };
+        speed = (data['rate'] as num).toDouble();
+        volume = (data['volume'] as num).toDouble();
+        replayGain = data['gain'] as String? ?? 'no';
+        deClickEnabled = data['declick'] == true;
+        _loadedOutput = data['loaded'] == true;
+        final changed = oldRef != currentRef ||
+            (_transition >= 0 && _transition != nextTransition);
+        _transition = nextTransition;
+        if (changed && oldRef != null) {
+          emitListeningBoundary(
+              oldRef,
+              switch (data['boundary']) {
+                'completed' => ListeningBoundaryKind.completed,
+                'repeatOne' => ListeningBoundaryKind.repeatOne,
+                'stopped' => ListeningBoundaryKind.stopped,
+                _ => ListeningBoundaryKind.manualSkip,
+              });
+          cache.release(oldRef);
+        }
+        if (currentRef == null) {
+          current = null;
+        } else if (current?.ref != currentRef) {
+          current = await db.track(currentRef!);
+        }
+        if (_closing) return;
+        duration = Duration(
+          milliseconds: (data['duration'] as num?)?.toInt() ??
+              (_entries.isEmpty
+                  ? 0
+                  : (_entries[index]['duration'] as num?)?.toInt() ?? 0),
+        );
+        if (old?.ref != current?.ref || changed) {
+          _warmCurrent();
+        }
+        _scheduleAhead();
+        notifyListeners();
+        await _control.invokeMethod<void>('ackSnapshot', {
+          'sessionId': _sessionId,
+          'revision': _acceptedRevision,
+        });
+        final now = DateTime.now().millisecondsSinceEpoch;
+        if (!_initializing && (changed || now - _savedAt >= 5000)) {
+          _savedAt = now;
+          await db.saveQueue(snapshot);
+        }
       });
-      cache.release(oldRef);
+
+  /// Head-unit library browsing (Android Auto / CarWith media browsers).
+  /// Only public metadata leaves Dart: identities, titles and counts. Source
+  /// URLs and credentials stay in the resolver path.
+  Future<Map<String, Object?>?> _browse(Map<String, dynamic> args) async {
+    final parent = args['parent'] as String? ?? 'root';
+    final offset = (args['offset'] as num?)?.toInt() ?? 0;
+    final limit = ((args['limit'] as num?)?.toInt() ?? 100).clamp(1, 250);
+    if (offset < 0) return null;
+    final catalog = LibraryCatalog(db);
+    Map<String, Object?> folder(String id, String title, String subtitle) => {
+          'id': id,
+          'title': title,
+          'subtitle': subtitle,
+          'browsable': true,
+          'playable': false,
+        };
+    Map<String, Object?> song(Track track) => {
+          'id': track.ref.key,
+          'title': track.title,
+          'subtitle': track.artist,
+          'browsable': false,
+          'playable': true,
+          'duration': track.durationMs,
+        };
+    if (parent == 'root') {
+      final items = [
+        folder('playlists', '歌单', ''),
+        folder('albums', '专辑', ''),
+        folder('artists', '艺术家', ''),
+        folder('songs', '全部歌曲', ''),
+      ];
+      return {'items': items, 'total': items.length};
     }
-    if (currentRef == null) {
-      current = null;
-    } else if (current?.ref != currentRef) {
-      current = await db.track(currentRef!);
+    if (parent == 'playlists') {
+      final all = await db.playlists();
+      final items = all
+          .skip(offset)
+          .take(limit)
+          .map((p) => folder('playlist:${p.id}', p.name, ''))
+          .toList();
+      return {'items': items, 'total': all.length};
     }
-    if (_closing) return;
-    duration = Duration(
-      milliseconds:
-          (data['duration'] as num?)?.toInt() ??
-          (_entries.isEmpty
-              ? 0
-              : (_entries[index]['duration'] as num?)?.toInt() ?? 0),
-    );
-    if (old?.ref != current?.ref || changed) {
-      _warmCurrent();
+    if (parent.startsWith('playlist:')) {
+      final keys = await db.playlistKeys(parent.substring('playlist:'.length));
+      final items = <Map<String, Object?>>[];
+      for (final key in keys.skip(offset).take(limit)) {
+        final track = await db.track(TrackRef.parse(key));
+        if (track != null && !track.missing) items.add(song(track));
+      }
+      return {'items': items, 'total': keys.length};
     }
-    _scheduleAhead();
-    notifyListeners();
-    await _control.invokeMethod<void>('ackSnapshot', {
-      'sessionId': _sessionId,
-      'revision': _acceptedRevision,
-    });
-    final now = DateTime.now().millisecondsSinceEpoch;
-    if (!_initializing && (changed || now - _savedAt >= 5000)) {
-      _savedAt = now;
-      await db.saveQueue(snapshot);
+    final CatalogQuery query;
+    if (parent == 'albums') {
+      query = const CatalogQuery(view: 1);
+    } else if (parent == 'artists') {
+      query = const CatalogQuery(view: 2);
+    } else if (parent == 'songs') {
+      query = const CatalogQuery(view: 0);
+    } else if (parent.startsWith('album:')) {
+      query = CatalogQuery(
+        groupKind: 'album',
+        groupKey: parent.substring('album:'.length),
+        sort: 'track_number',
+      );
+    } else if (parent.startsWith('artist:')) {
+      query = CatalogQuery(
+        groupKind: 'artist',
+        groupKey: parent.substring('artist:'.length),
+      );
+    } else {
+      return null;
     }
-  });
+    final page = await catalog.page(query, offset: offset, limit: limit);
+    final items = <Map<String, Object?>>[];
+    for (final row in page.rows) {
+      switch (parent) {
+        case 'albums':
+          items.add(
+            folder(
+              'album:${row.key}',
+              row.track.album.isEmpty ? '未知专辑' : row.track.album,
+              row.track.albumArtist.isEmpty
+                  ? row.track.artist
+                  : row.track.albumArtist,
+            ),
+          );
+        case 'artists':
+          items.add(
+            folder('artist:${row.key}', row.track.artist, '${row.count} 首'),
+          );
+        default:
+          items.add(song(row.track));
+      }
+    }
+    return {'items': items, 'total': page.total};
+  }
+
+  Future<Map<String, Object?>?> _trackInfo(String key) async {
+    final track = await db.track(TrackRef.parse(key));
+    if (track == null) return null;
+    return {
+      'key': track.ref.key,
+      'sourceId': track.ref.sourceId,
+      'title': track.title,
+      'artist': track.artist,
+      'album': track.album,
+      'duration': track.durationMs,
+    };
+  }
 
   Future<Map<String, Object?>> _resolve(TrackRef ref) async {
     final epoch = _sourceEpochs[ref.sourceId] ?? 0;
@@ -389,9 +515,9 @@ class AndroidMedia3Playback extends PlaybackCoordinator {
 
   @override
   Future<void> setPlaybackMode(PlaybackMode mode) => _command('mode', {
-    'repeat': mode == PlaybackMode.singleLoop ? 1 : 2,
-    'shuffle': mode == PlaybackMode.shuffle,
-  });
+        'repeat': mode == PlaybackMode.singleLoop ? 1 : 2,
+        'shuffle': mode == PlaybackMode.shuffle,
+      });
   @override
   Future<void> enqueueAll(List<TrackRef> refs) => _insert(refs, next: false);
   @override
@@ -419,18 +545,19 @@ class AndroidMedia3Playback extends PlaybackCoordinator {
       });
   @override
   Future<void> removeAt(int index) => _queueEdits.synchronized(() async {
-    await _command('snapshot');
-    if (index < 0 || index >= _entries.length) return;
-    final items = [..._entries]..removeAt(index);
-    await _command('queue', {
-      'items': items,
-      'index': (index < snapshot.index ? snapshot.index - 1 : snapshot.index)
-          .clamp(0, max(0, items.length - 1)),
-      'keepOutput': index != snapshot.index,
-      'play': _intent,
-      'position': index == snapshot.index ? 0 : position.inMilliseconds,
-    });
-  });
+        await _command('snapshot');
+        if (index < 0 || index >= _entries.length) return;
+        final items = [..._entries]..removeAt(index);
+        await _command('queue', {
+          'items': items,
+          'index':
+              (index < snapshot.index ? snapshot.index - 1 : snapshot.index)
+                  .clamp(0, max(0, items.length - 1)),
+          'keepOutput': index != snapshot.index,
+          'play': _intent,
+          'position': index == snapshot.index ? 0 : position.inMilliseconds,
+        });
+      });
   @override
   Future<void> clearQueue() async {
     ++_queueEpoch;
@@ -454,18 +581,18 @@ class AndroidMedia3Playback extends PlaybackCoordinator {
       _command('invalidate', {'sourceId': sourceId});
   @override
   Future<void> save() => _updates.synchronized(
-    () => db.saveQueue(
-      QueueSnapshot(
-        tracks: snapshot.tracks,
-        index: snapshot.index,
-        positionMs: position.inMilliseconds,
-        repeat: snapshot.repeat,
-        shuffle: snapshot.shuffle,
-        order: snapshot.order,
-        history: snapshot.history,
-      ),
-    ),
-  );
+        () => db.saveQueue(
+          QueueSnapshot(
+            tracks: snapshot.tracks,
+            index: snapshot.index,
+            positionMs: position.inMilliseconds,
+            repeat: snapshot.repeat,
+            shuffle: snapshot.shuffle,
+            order: snapshot.order,
+            history: snapshot.history,
+          ),
+        ),
+      );
 
   @override
   void setLyricsLoader(Future<String?> Function(Track) loader) {
@@ -526,9 +653,8 @@ class AndroidMedia3Playback extends PlaybackCoordinator {
         indices.add(order[next % order.length]);
       }
     }
-    final refs = indices
-        .map((i) => TrackRef.parse(snapshot.tracks[i]))
-        .toList();
+    final refs =
+        indices.map((i) => TrackRef.parse(snapshot.tracks[i])).toList();
     final plan = jsonEncode([
       _intent,
       snapshot.repeat.name,
@@ -586,8 +712,7 @@ class AndroidMedia3Playback extends PlaybackCoordinator {
     if (_closing ||
         epoch != _artEpoch ||
         currentRef != track.ref ||
-        file == null)
-      return;
+        file == null) return;
     final directory = Directory(
       p.join((await getTemporaryDirectory()).path, 'media_session_covers'),
     );
@@ -632,8 +757,8 @@ class AndroidMedia3Playback extends PlaybackCoordinator {
     while (_resolving.isNotEmpty) {
       await Future.wait(
         _resolving.toList().map(
-          (f) => f.then<void>((_) {}, onError: (Object _) {}),
-        ),
+              (f) => f.then<void>((_) {}, onError: (Object _) {}),
+            ),
       );
     }
     while (_background.isNotEmpty) {

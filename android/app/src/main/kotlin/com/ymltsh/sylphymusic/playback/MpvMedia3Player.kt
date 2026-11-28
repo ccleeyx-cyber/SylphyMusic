@@ -592,12 +592,24 @@ class MpvMedia3Player(private val app: SylphyApplication) : SimpleBasePlayer(Loo
     }
     override fun handleSetPlayWhenReady(playWhenReady: Boolean): ListenableFuture<*> { setIntent(playWhenReady); return Futures.immediateVoidFuture() }
     override fun handleSetMediaItems(mediaItems: List<MediaItem>, startIndex: Int, startPositionMs: Long): ListenableFuture<*> {
-        // External browsers can select an existing, exact media identity. They
-        // cannot introduce URLs, credentials or arbitrary local files.
+        // External browsers select exact TrackRef identities (queue items or
+        // browsed library tracks). They cannot introduce URLs, credentials or
+        // arbitrary local files: playback resolves through the Dart vault.
         val selected = mediaItems.map { item ->
-            JSONObject((queue.firstOrNull { it.optString("key") == item.mediaId }
-                ?: throw IllegalArgumentException("Unknown media identity")).toString())
-                .put("entryId", UUID.randomUUID().toString())
+            val existing = queue.firstOrNull { it.optString("key") == item.mediaId }
+            if (existing != null) {
+                JSONObject(existing.toString()).put("entryId", UUID.randomUUID().toString())
+            } else {
+                val sourceId = try { JSONArray(item.mediaId).getString(0) }
+                    catch (_: Exception) { throw IllegalArgumentException("Unknown media identity") }
+                val metadata = item.mediaMetadata
+                JSONObject().put("entryId", UUID.randomUUID().toString())
+                    .put("key", item.mediaId).put("sourceId", sourceId)
+                    .put("title", metadata.title?.toString() ?: "")
+                    .put("artist", metadata.artist?.toString() ?: "")
+                    .put("album", metadata.albumTitle?.toString() ?: "")
+                    .put("duration", 0)
+            }
         }
         custom("queue", JSONObject().put("items", JSONArray(selected))
             .put("index", if (startIndex == C.INDEX_UNSET) 0 else startIndex)

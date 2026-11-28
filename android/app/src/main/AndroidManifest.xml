@@ -154,6 +154,9 @@
         </service>
         <!-- System-killed playback resumption is not advertised until a native
              source authorization checkpoint is available for every source. -->
+        <!-- Android Auto media browsing (sideload + developer mode). -->
+        <meta-data android:name="com.google.android.gms.car.application"
+            android:resource="@xml/automotive_app_desc" />
     </application>
     <!-- Required to query activities that can process text, see:
          https://developer.android.com/training/package-visibility and

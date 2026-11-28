@@ -12,6 +12,7 @@ import com.google.common.collect.ImmutableList
 import androidx.media3.session.*
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
+import com.google.common.util.concurrent.SettableFuture
 import com.ymltsh.sylphymusic.MainActivity
 import com.ymltsh.sylphymusic.SylphyApplication
 import com.ymltsh.sylphymusic.R
@@ -42,38 +43,82 @@ class SylphyMediaLibraryService : MediaLibraryService() {
         session = MediaLibrarySession.Builder(this, player, object : MediaLibrarySession.Callback {
             override fun onAddMediaItems(session: MediaSession, controller: MediaSession.ControllerInfo,
                                          mediaItems: List<MediaItem>): ListenableFuture<List<MediaItem>> {
+                // Queue identities resolve locally; browsed library identities
+                // are answered by the Dart catalog. URLs/credentials never
+                // enter this path — playback still resolves through Dart.
                 val known = player.libraryItems().associateBy { it.mediaId }
-                val items = mediaItems.map { known[it.mediaId] ?: return Futures.immediateFailedFuture(IllegalArgumentException("Unknown media identity")) }
-                return Futures.immediateFuture(items)
+                val app = application as SylphyApplication
+                val futures = mediaItems.map { item ->
+                    known[item.mediaId]?.let { Futures.immediateFuture(it) }
+                        ?: trackItem(app, item.mediaId)
+                }
+                return Futures.allAsList(futures)
             }
             override fun onGetLibraryRoot(session: MediaLibrarySession, browser: MediaSession.ControllerInfo,
                                           params: LibraryParams?): ListenableFuture<LibraryResult<MediaItem>> =
-                Futures.immediateFuture(LibraryResult.ofItem(MediaItem.Builder().setMediaId("sylphy.queue")
-                    .setMediaMetadata(MediaMetadata.Builder().setTitle("当前播放队列").setIsBrowsable(true).setIsPlayable(false).build()).build(), params))
+                Futures.immediateFuture(LibraryResult.ofItem(MediaItem.Builder().setMediaId("root")
+                    .setMediaMetadata(MediaMetadata.Builder().setTitle("风灵音乐").setIsBrowsable(true).setIsPlayable(false).build()).build(), params))
             override fun onGetChildren(session: MediaLibrarySession, browser: MediaSession.ControllerInfo,
                                        parentId: String, page: Int, pageSize: Int, params: LibraryParams?): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
-                if (parentId != "sylphy.queue" || page < 0 || pageSize <= 0) return Futures.immediateFuture(LibraryResult.ofError(LibraryResult.RESULT_ERROR_BAD_VALUE))
-                val entries = player.libraryItems()
-                val start = (page.toLong() * pageSize).coerceAtMost(entries.size.toLong()).toInt()
-                return Futures.immediateFuture(LibraryResult.ofItemList(entries.subList(start, (start.toLong() + pageSize).coerceAtMost(entries.size.toLong()).toInt()), params))
+                if (page < 0) return Futures.immediateFuture(LibraryResult.ofError(LibraryResult.RESULT_ERROR_BAD_VALUE))
+                if (parentId == "sylphy.queue") {
+                    // Legacy queue-only root kept for older controllers.
+                    val size = if (pageSize <= 0) 200 else pageSize
+                    val entries = player.libraryItems()
+                    val start = (page.toLong() * size).coerceAtMost(entries.size.toLong()).toInt()
+                    return Futures.immediateFuture(LibraryResult.ofItemList(entries.subList(start, (start.toLong() + size).coerceAtMost(entries.size.toLong()).toInt()), params))
+                }
+                val size = if (pageSize <= 0) 200 else pageSize.coerceAtMost(250)
+                val result = SettableFuture.create<LibraryResult<ImmutableList<MediaItem>>>()
+                try {
+                    (application as SylphyApplication).browseLibrary(parentId, page * size, size) { data ->
+                        try {
+                            if (data == null) {
+                                result.set(LibraryResult.ofError(LibraryResult.RESULT_ERROR_UNKNOWN))
+                                return@browseLibrary
+                            }
+                            val items = data.optJSONArray("items") ?: org.json.JSONArray()
+                            val mapped = (0 until items.length()).map { browseItem(items.getJSONObject(it)) }
+                            result.set(LibraryResult.ofItemList(ImmutableList.copyOf(mapped), params))
+                        } catch (_: Exception) {
+                            result.set(LibraryResult.ofError(LibraryResult.RESULT_ERROR_UNKNOWN))
+                        }
+                    }
+                } catch (_: Exception) {
+                    result.set(LibraryResult.ofError(LibraryResult.RESULT_ERROR_UNKNOWN))
+                }
+                return result
             }
             override fun onGetItem(session: MediaLibrarySession, browser: MediaSession.ControllerInfo,
                                    mediaId: String): ListenableFuture<LibraryResult<MediaItem>> {
-                val item = player.libraryItems().firstOrNull { it.mediaId == mediaId }
-                return Futures.immediateFuture(if (item == null) LibraryResult.ofError(LibraryResult.RESULT_ERROR_BAD_VALUE) else LibraryResult.ofItem(item, null))
+                player.libraryItems().firstOrNull { it.mediaId == mediaId }?.let {
+                    return Futures.immediateFuture(LibraryResult.ofItem(it, null))
+                }
+                val result = SettableFuture.create<LibraryResult<MediaItem>>()
+                val app = application as SylphyApplication
+                Futures.addCallback(trackItem(app, mediaId), object : com.google.common.util.concurrent.FutureCallback<MediaItem> {
+                    override fun onSuccess(item: MediaItem?) {
+                        result.set(if (item == null) LibraryResult.ofError(LibraryResult.RESULT_ERROR_BAD_VALUE) else LibraryResult.ofItem(item, null))
+                    }
+                    override fun onFailure(t: Throwable) { result.set(LibraryResult.ofError(LibraryResult.RESULT_ERROR_BAD_VALUE)) }
+                }, ContextCompat.getMainExecutor(this@SylphyMediaLibraryService))
+                return result
             }
             override fun onConnectAsync(session: MediaSession, controller: MediaSession.ControllerInfo): ListenableFuture<MediaSession.ConnectionResult> {
                 // Media3 1.11's deprecated Callback.onConnect returns an EMPTY
                 // sentinel, not the default controller permissions. Copying it
                 // strips GET_TIMELINE, PLAY_PAUSE, SEEK and all other commands
                 // from both Flutter and Media3's own notification controller.
-                val accepted = MediaSession.ConnectionResult.AcceptedResultBuilder(session, controller)
+                // External media browsers (Android Auto / CarWith) get the
+                // standard session + library commands so they can browse and
+                // play; the private sylphy.control command stays own-package.
+                val commands = MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS.buildUpon()
                 if (controller.packageName == packageName) {
-                    accepted.setAvailableSessionCommands(
-                        MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS.buildUpon()
-                            .add(SessionCommand("sylphy.control", Bundle.EMPTY)).build())
-                    accepted.setAvailablePlayerCommands(MediaSession.ConnectionResult.DEFAULT_PLAYER_COMMANDS)
+                    commands.add(SessionCommand("sylphy.control", Bundle.EMPTY))
                 }
+                val accepted = MediaSession.ConnectionResult.AcceptedResultBuilder(session, controller)
+                    .setAvailableSessionCommands(commands.build())
+                    .setAvailablePlayerCommands(MediaSession.ConnectionResult.DEFAULT_PLAYER_COMMANDS)
                 return Futures.immediateFuture(accepted.build())
             }
             override fun onCustomCommand(session: MediaSession, controller: MediaSession.ControllerInfo,
@@ -110,6 +155,38 @@ class SylphyMediaLibraryService : MediaLibraryService() {
         }).setSessionActivity(activity).build()
     }
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? = session
+    private fun browseItem(json: org.json.JSONObject): MediaItem {
+        val browsable = json.optBoolean("browsable")
+        val metadata = MediaMetadata.Builder()
+            .setTitle(json.optString("title"))
+            .setSubtitle(json.optString("subtitle").takeIf { it.isNotEmpty() })
+            .setIsBrowsable(browsable)
+            .setIsPlayable(json.optBoolean("playable"))
+            .build()
+        return MediaItem.Builder().setMediaId(json.getString("id")).setMediaMetadata(metadata).build()
+    }
+    /** Resolves a library identity to a playable MediaItem via the Dart catalog. */
+    private fun trackItem(app: SylphyApplication, mediaId: String): ListenableFuture<MediaItem> {
+        val result = SettableFuture.create<MediaItem>()
+        try {
+            app.trackInfo(mediaId) { info ->
+                try {
+                    if (info == null) {
+                        result.setException(IllegalArgumentException("Unknown media identity"))
+                        return@trackInfo
+                    }
+                    result.set(MediaItem.Builder().setMediaId(info.optString("key", mediaId))
+                        .setMediaMetadata(MediaMetadata.Builder()
+                            .setTitle(info.optString("title"))
+                            .setArtist(info.optString("artist"))
+                            .setAlbumTitle(info.optString("album"))
+                            .setIsPlayable(true).setIsBrowsable(false).build())
+                        .build())
+                } catch (e: Exception) { result.setException(e) }
+            }
+        } catch (e: Exception) { result.setException(e) }
+        return result
+    }
     @Suppress("DEPRECATION")
     private fun observeOwnForeground(): String = try {
         val services = getSystemService(android.app.ActivityManager::class.java).getRunningServices(32)
